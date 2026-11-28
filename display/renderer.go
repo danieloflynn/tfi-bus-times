@@ -23,6 +23,12 @@ import (
 type StopSection struct {
 	Label    string
 	Arrivals []gtfs.Arrival
+	// EmptyTitle/EmptyDetail explain an empty section (see EmptyText), e.g.
+	// "No services scheduled today" / "Next: Mon 05:48". Ignored when
+	// Arrivals is non-empty; when EmptyTitle is "" the generic
+	// "No departures" message is shown.
+	EmptyTitle  string
+	EmptyDetail string
 }
 
 // Layout constants for a 250 × 122 landscape display (2.13").
@@ -135,7 +141,7 @@ func minLabel(mins int, zeroLabel string) string {
 // On small displays (< hdMinWidth) all sections are merged into one sorted list.
 // On HD displays each section gets its own labelled band.
 func Render(sections []StopSection, now, feedTime time.Time, width, height int) *image.Gray {
-	return renderInto(image.NewGray(image.Rect(0, 0, width, height)), sections, now, feedTime, width, height)
+	return renderInto(image.NewGray(image.Rect(0, 0, width, height)), sections, now, feedTime, width, height, "")
 }
 
 // Renderer renders frames while reusing a single backing image buffer across
@@ -146,6 +152,10 @@ func Render(sections []StopSection, now, feedTime time.Time, width, height int) 
 // copies pixels synchronously, so this holds for the production loop.
 type Renderer struct {
 	buf *image.Gray
+	// Weather is the header weather label (e.g. "9°C Cloudy"), drawn after
+	// the version on the HD header. "" draws nothing. Set by the caller before
+	// each Render; the small/e-ink header has no room and ignores it.
+	Weather string
 }
 
 // Render draws into the reused buffer, reallocating only when the dimensions
@@ -156,14 +166,14 @@ func (r *Renderer) Render(sections []StopSection, now, feedTime time.Time, width
 	}
 	// Background reset is handled per-path (renderHD clears to black; the small
 	// path fills white), so the reused buffer needs no clearing here.
-	return renderInto(r.buf, sections, now, feedTime, width, height)
+	return renderInto(r.buf, sections, now, feedTime, width, height, r.Weather)
 }
 
 // renderInto draws onto the provided image, dispatching by width. The buffer's
 // prior contents are reset by the chosen path, so a reused buffer is safe.
-func renderInto(img *image.Gray, sections []StopSection, now, feedTime time.Time, width, height int) *image.Gray {
+func renderInto(img *image.Gray, sections []StopSection, now, feedTime time.Time, width, height int, weather string) *image.Gray {
 	if width >= hdMinWidth {
-		return renderHD(img, sections, now, feedTime, width, height)
+		return renderHD(img, sections, now, feedTime, width, height, weather)
 	}
 
 	// --- Small-display path: flatten all sections into one sorted list ---
@@ -205,8 +215,17 @@ func renderInto(img *image.Gray, sections []StopSection, now, feedTime time.Time
 	hLine(img, 0, width, headerHeight, black)
 
 	if len(allArrivals) == 0 {
-		drawTextCentred(img, "No departures", width/2, height/2-6, black)
-		drawTextCentred(img, fmt.Sprintf("in next %d min", maxMins(now)), width/2, height/2+8, black)
+		// Every section is empty. The merged board has one message area, so
+		// show the first section's explanation if any section has one.
+		title, detail := "No departures", fmt.Sprintf("in next %d min", maxMins(now))
+		for _, sec := range sections {
+			if sec.EmptyTitle != "" {
+				title, detail = sec.EmptyTitle, sec.EmptyDetail
+				break
+			}
+		}
+		drawTextCentred(img, title, width/2, height/2-6, black)
+		drawTextCentred(img, detail, width/2, height/2+8, black)
 		return img
 	}
 

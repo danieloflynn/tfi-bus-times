@@ -19,6 +19,7 @@ const (
   hdSectionBarHeight = 36
   hdRowHeight        = 40
 	hdSectionSeparator = 4  // px between sections
+	hdHeaderGap        = 24 // px between the version and the weather label
 
 	// Base column zones calibrated for 1872 px width.
 	hdRouteBoxStart      = 0   // always left edge
@@ -52,7 +53,7 @@ func RowsPerSection(numSections, width, height int) int {
 // Each section gets a labelled header bar followed by its arrival rows.
 // Available height is divided evenly between sections. The image is reset to the
 // black background here, so callers may reuse a buffer across frames.
-func renderHD(img *image.Gray, sections []StopSection, now, feedTime time.Time, width, height int) *image.Gray {
+func renderHD(img *image.Gray, sections []StopSection, now, feedTime time.Time, width, height int, weather string) *image.Gray {
 	// Scale column x-coordinates proportionally from the 1872-px base layout.
 	s := float64(width) / 1872.0
 	sc := func(base int) int { return int(math.Round(float64(base) * s)) }
@@ -65,10 +66,15 @@ func renderHD(img *image.Gray, sections []StopSection, now, feedTime time.Time, 
 	// resets a reused one.
 	clear(img.Pix)
 
-	// Top header: build version on the left, timestamp on the right.
+	// Top header: build version then weather on the left, timestamp on the right.
 	headerBaseline := (hdHeaderHeight + fonts.HeaderAscent) / 2
+	x := 4
 	if Version != "" {
-		hdDrawText(img, Version, 4, headerBaseline, white, fonts.HeaderFace)
+		hdDrawText(img, Version, x, headerBaseline, white, fonts.HeaderFace)
+		x += hdMeasureString(fonts.HeaderFace, Version) + hdHeaderGap
+	}
+	if weather != "" {
+		hdDrawText(img, weather, x, headerBaseline, white, fonts.HeaderFace)
 	}
 	updated := "Updated: " + feedTime.Format("15:04:05")
 	// Only in the (rare) stale case does this concatenate a second time; the
@@ -125,10 +131,22 @@ func renderHD(img *image.Gray, sections []StopSection, now, feedTime time.Time, 
 
 		arrivals := sec.Arrivals
 		if len(arrivals) == 0 {
-			// "No departures" centred in the section body.
+			// Empty section: a centred title ("No departures", or the reason
+			// from EmptyText) with an optional detail line beneath it.
 			bodyMid := y + heightPerSection/2
-			msg := "No departures"
+			msg := sec.EmptyTitle
+			if msg == "" {
+				msg = "No departures"
+			}
+			if sec.EmptyDetail != "" {
+				// Lift the title so the pair is centred as a block.
+				bodyMid -= fonts.HeaderAscent
+			}
 			hdDrawText(img, msg, (width-hdMeasureString(fonts.BodyFace, msg))/2, bodyMid, white, fonts.BodyFace)
+			if sec.EmptyDetail != "" {
+				dy := bodyMid + bodyAscent + 8
+				hdDrawText(img, sec.EmptyDetail, (width-hdMeasureString(fonts.HeaderFace, sec.EmptyDetail))/2, dy, white, fonts.HeaderFace)
+			}
 			y += heightPerSection - hdSectionBarHeight
 			continue
 		}
