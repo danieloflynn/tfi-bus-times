@@ -82,7 +82,19 @@ display_model: "lcd"
 
 Find `stop_number` values by looking up your stop on [transportforireland.ie](https://www.transportforireland.ie/) or the TFI Live app — it's the number printed on the physical stop pole.
 
-Optional fields: `routes` (filter by route short name), `poll_interval_seconds` (default 60), `page_interval_seconds` / `max_pages` (paging through arrivals), `max_minutes` (default 90), `framebuffer_device` (default `/dev/fb0`), `start_time` / `stop_time` (wake/sleep schedule). See `config.yaml.example` for the full list with comments.
+Optional fields: `routes` (filter by route short name), `poll_interval_seconds` (default 60), `page_interval_seconds` / `max_pages` (paging through arrivals), `max_minutes` (default 90), `framebuffer_device` (default `/dev/fb0`), `start_time` / `stop_time` (wake/sleep schedule), `weather` (header weather — see below). See `config.yaml.example` for the full list with comments.
+
+### Weather in the header (optional)
+
+Set a location and the board shows current conditions next to the version in the top-left, e.g. `9°C Drizzle · Rain 40%` (the rain chance appears when it's 30 % or more over the next 3 hours):
+
+```yaml
+weather:
+  latitude: 53.321
+  longitude: -6.212
+```
+
+Forecasts come from [Met Éireann](https://www.met.ie/)'s open-data API (no key needed), refreshed every 15 minutes; the label disappears if no fetch has succeeded for 3 hours. Forecast data: Met Éireann, licensed [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 > Keeping `api_key` in `config.yaml` is fine for a single device. If you'd rather keep secrets out of the config file entirely (e.g. before committing it anywhere), put `api_key` in a separate `secrets.yaml` instead — see `secrets.yaml.example`. If `secrets.yaml` exists and sets `api_key`, it takes priority over the one in `config.yaml`; if it's absent, `config.yaml`'s `api_key` is used (the systemd service always points at `/etc/tfi-display/secrets.yaml`, but a missing file there is not an error).
 
@@ -139,6 +151,20 @@ receiving live data and every listed arrival is a scheduled time, not a
 realtime one. Check `journalctl -u tfi-display -n 50` — and note the
 watchdog (`feed_watchdog_seconds`, 30 minutes by default) will restart the
 service on its own if the feed never comes back.
+
+If a stop has nothing to show, its section explains why instead of just
+"No departures", using the timetable and live cancellations the board already
+has:
+
+| Message | Meaning |
+| --- | --- |
+| No services scheduled today | Nothing is timetabled today — typically planned engineering works or a closure the operator removed from the timetable |
+| Services cancelled | Trips are timetabled in the window but the live feed has cancelled all of them |
+| No more services today | Service has finished for the day |
+| No departures | There is service, just nothing catchable in the lookahead window |
+
+Each is followed by the next scheduled departure where one exists within a
+week, e.g. `Next: Mon 06:06`.
 
 ## Making changes later
 

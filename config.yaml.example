@@ -100,6 +100,16 @@ display_model: "lcd"
 # stop_time: "22:00"
 
 # -----------------------------------------------------------------------
+# Weather (optional): show current conditions in the header next to the
+# version, e.g. "9°C Drizzle · Rain 40%".  Forecast from Met Éireann's
+# open-data API (no key needed; CC BY 4.0), refreshed every 15 minutes.
+# Omit to disable.
+# -----------------------------------------------------------------------
+# weather:
+#   latitude: 53.321
+#   longitude: -6.212
+
+# -----------------------------------------------------------------------
 # Remote logging (optional): reports this device's own log lines to the
 # update server configured via base_url/device_token in secrets.yaml — see
 # "Remote Logging" in README.md. Filters which levels are sent; debug/info/
