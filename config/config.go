@@ -20,6 +20,17 @@ type StopConfig struct {
 	WalkingMinutes int `yaml:"walking_minutes"`
 }
 
+// WeatherConfig locates the header weather forecast. Leaving both coordinates
+// unset (0) disables the weather label entirely.
+type WeatherConfig struct {
+	Latitude  float64 `yaml:"latitude"`
+	Longitude float64 `yaml:"longitude"`
+}
+
+// Enabled reports whether a location is configured. (0, 0) is in the Gulf of
+// Guinea, so treating it as "unset" costs nothing for an Irish board.
+func (w WeatherConfig) Enabled() bool { return w.Latitude != 0 || w.Longitude != 0 }
+
 // Config is loaded from config.yaml at startup.
 type Config struct {
 	APIKey            string       `yaml:"api_key"`
@@ -51,6 +62,9 @@ type Config struct {
 	DataDir           string       `yaml:"data_dir"`
 	StartTime         string       `yaml:"start_time"` // e.g. "07:00" — display powers on
 	StopTime          string       `yaml:"stop_time"`  // e.g. "22:00" — display powers off
+	// Weather shows a current-conditions label in the HD header (Met Éireann
+	// forecast for this point). Optional; omitted = no weather.
+	Weather WeatherConfig `yaml:"weather"`
 
 	// BaseURL/DeviceToken authenticate tfi-display to the same update server
 	// tfi-agent already syncs config/releases with (see agent.secretSettings).
@@ -133,6 +147,10 @@ func loadFile(path string) (*Config, error) {
 		if _, err := time.Parse("15:04", cfg.StopTime); err != nil {
 			return nil, fmt.Errorf("invalid stop_time %q: expected HH:MM 24-hour format", cfg.StopTime)
 		}
+	}
+
+	if w := cfg.Weather; w.Enabled() && (w.Latitude < -90 || w.Latitude > 90 || w.Longitude < -180 || w.Longitude > 180) {
+		return nil, fmt.Errorf("weather: latitude/longitude out of range (%v, %v)", w.Latitude, w.Longitude)
 	}
 
 	if len(cfg.Stops) == 0 {

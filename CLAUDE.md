@@ -34,8 +34,9 @@ Exact versions: `go.mod`.
 
 - **`main.go`** — orchestration. Loads config, builds the `StaticDB`, starts the RT poller,
   and runs three tickers: refresh (re-render), page (advance arrival page), schedule
-  (wake/sleep). Also runs the background static refresher and feed watchdog goroutines.
-  `renderAndDisplay` queries each stop and windows the results into pages.
+  (wake/sleep). Also runs the background static refresher, feed watchdog, and weather
+  (`weather_loop.go`) goroutines. `renderAndDisplay` queries each stop and windows the results
+  into pages; for an empty stop it fills the section's reason via `empty_cache.go`.
 - **`config/`** — YAML loading, defaults, validation. `LoadWithSecrets(config, secrets)` is the
   production entry point (`api_key`: secrets.yaml → `TFI_API_KEY` → config.yaml);
   `Load(path)` is for tests.
@@ -46,10 +47,13 @@ Exact versions: `go.mod`.
   - `realtime.go` / `realtime_decode.go` — `Poller` fetches TripUpdates; a custom streaming
     wire-format decoder fills the concurrent-safe `LiveStore` (delays, cancellations, added trips).
   - `arrivals.go` — `QueryArrivals[Into]` joins static + live into a time-sorted `[]Arrival` for a stop.
+  - `explain.go` — `ExplainEmpty` classifies an empty stop (no service today / all cancelled /
+    finished / gap) and finds the next scheduled departure, from the timetable + RT cancellations.
   - `httpclient.go` — the package's only HTTP clients.
 - **`display/`** — `renderer_hd.go` (≥ 800 px, primary: per-stop section bands, Atkinson
   Hyperlegible from `fonts/`, columns scaled from a 1872-px base); `renderer.go` (legacy
-  small/e-ink path, plus the reusable `Renderer`); `version.go`; `driver/` (`Driver` interface,
+  small/e-ink path, plus the reusable `Renderer`, which carries the header `Weather` label);
+  `empty.go` (`EmptyText`: reason → section text); `version.go`; `driver/` (`Driver` interface,
   `lcd_dpi.go` for RGB565 framebuffer output, `mock.go` for PNG output).
 - **`fonts/`** — embedded TTF and pre-built faces (`HeaderFace`, `BodyFace`, `RouteFace`, `SmallFace`, `TinyFace`).
 - **`agent/`, `cmd/agent/`** — `tfi-agent`: each cycle checks `/api/tfi/v1/latest` for a new
@@ -57,6 +61,8 @@ Exact versions: `go.mod`.
 - **`updater/`** — install logic with no network calls: `Run` (binary) and `ApplyConfig`
   (config file), each doing backup → atomic write → service restart → verify → rollback.
 - **`remotelog/`** — fire-and-forget device log reporting to the update server.
+- **`weather/`** — Met Éireann point-forecast client (no key, CC BY 4.0) → header label
+  (`Summary.Label`), published through an atomic `Store` that hides labels older than 3 h.
 - **`hardware_linux.go` / `hardware_stub.go`** — build-tag split, so the binary also builds on macOS for mock runs.
 
 ## Invariants — don't break these
@@ -77,11 +83,16 @@ referenced code.
   under a whitelist (`RouteResolved`), and fall back to `departure` when `arrival` is absent.
 - Walking cutoff is strictly-under: an arrival exactly at `now + walking_minutes` is shown.
 - Diagnostic logs on the per-render path go through `LiveStore.DiagLogOnce`, at most once per poll.
+- `ExplainEmpty` scans ~9 service days of stop times. Call it only for empty sections and only via
+  `emptyCache`, which recomputes when the minute, the poll, or the StaticDB changes. Planned closures
+  show up as missing trips in the static feed — that's what "No services scheduled today" detects.
+  RT cancellations are keyed by trip ID, which recurs daily, so they're only trusted within 12 h.
 
 **Reliability**
 - In `gtfs/`, never use `http.DefaultClient`/`http.Get`/`http.Head` — only the bounded clients in
   `httpclient.go` (`TestNoDefaultHTTPClient` enforces this). The Pi's WiFi drops sockets silently,
-  and an unbounded request wedges the poller forever. Any new network code elsewhere needs the same bounded-timeout treatment.
+  and an unbounded request wedges the poller forever. Any new network code elsewhere needs the same
+  bounded-timeout treatment (`weather/` has its own bounded client).
 - Feed watchdog (`feed_watchdog_seconds`) exits the process when polls stop succeeding.
   `tfi-display.service` relies on `Restart=always` and orders after `time-sync.target` (the Pi has no RTC).
 - The header shows `! STALE` past `display.StaleAfter` (`staleThreshold`: 10 missed polls, floored at 10 min). Don't make it twitchier.
@@ -131,6 +142,7 @@ agent). Start from `secrets.yaml.example` and `config.yaml.example`. Both binari
 | `start_time` / `stop_time`  | (unset)       | HH:MM wake/sleep; set both or neither; overnight ranges OK |
 | `update_interval_seconds`   | 3600          | Agent check cadence |
 | `remote_log_level`          | `info`        | debug/info/warn/error sent via `remotelog` |
+| `weather.latitude/longitude`| (unset → off) | Header weather location (Met Éireann forecast) |
 
 ## Workflow
 

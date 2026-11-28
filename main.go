@@ -14,6 +14,7 @@ import (
 	"tfi-display/display/driver"
 	"tfi-display/gtfs"
 	"tfi-display/remotelog"
+	"tfi-display/weather"
 )
 
 func main() {
@@ -218,6 +219,13 @@ func main() {
 		}()
 	}
 
+	// Header weather (optional). A nil store renders no label.
+	var wx *weather.Store
+	if cfg.Weather.Enabled() {
+		wx = &weather.Store{}
+		go runWeather(cfg.Weather, wx, rlog)
+	}
+
 	// Live data poller.
 	go func() {
 		base := cfg.PollIntervalSec
@@ -259,10 +267,12 @@ func main() {
 	// frame so the query reuses its backing array instead of allocating one per
 	// render (see QueryArrivalsInto). The slices live for the whole process.
 	arrScratch := make([][]gtfs.Arrival, len(cfg.Stops))
+	// Per-stop memo of why a section is empty (see emptyCache).
+	empties := make([]emptyCache, len(cfg.Stops))
 
 	// Render immediately on start (if awake).
 	if !sleeping {
-		renderAndDisplay(renderer, sections, arrScratch, drv, dbHolder, live, cfg, routeFilter, page, rlog)
+		renderAndDisplay(renderer, sections, arrScratch, empties, wx, drv, dbHolder, live, cfg, routeFilter, page, rlog)
 	}
 
 	// Signal handler for graceful shutdown.
@@ -281,7 +291,7 @@ func main() {
 					rlog.Warn("display wake failed: " + err.Error())
 				}
 				sleeping = false
-				renderAndDisplay(renderer, sections, arrScratch, drv, dbHolder, live, cfg, routeFilter, page, rlog)
+				renderAndDisplay(renderer, sections, arrScratch, empties, wx, drv, dbHolder, live, cfg, routeFilter, page, rlog)
 			} else if !sleeping && !active {
 				slog.Info("outside active hours — sleeping display")
 				rlog.Info("outside active hours — sleeping display")
@@ -294,12 +304,12 @@ func main() {
 			}
 		case <-refreshTicker.C:
 			if !sleeping {
-				renderAndDisplay(renderer, sections, arrScratch, drv, dbHolder, live, cfg, routeFilter, page, rlog)
+				renderAndDisplay(renderer, sections, arrScratch, empties, wx, drv, dbHolder, live, cfg, routeFilter, page, rlog)
 			}
 		case <-pageTicker.C:
 			if !sleeping {
 				page++
-				renderAndDisplay(renderer, sections, arrScratch, drv, dbHolder, live, cfg, routeFilter, page, rlog)
+				renderAndDisplay(renderer, sections, arrScratch, empties, wx, drv, dbHolder, live, cfg, routeFilter, page, rlog)
 			}
 		case sig := <-quit:
 			slog.Info("shutting down", "signal", sig)
@@ -399,6 +409,8 @@ func renderAndDisplay(
 	renderer *display.Renderer,
 	sections []display.StopSection,
 	arrScratch [][]gtfs.Arrival,
+	empties []emptyCache,
+	wx *weather.Store,
 	drv driver.Driver,
 	dbHolder *gtfs.DB,
 	live *gtfs.LiveStore,
@@ -426,9 +438,16 @@ func renderAndDisplay(
 		arrScratch[i] = full
 		totalArrivals += len(full)
 		start, end := pageWindow(len(full), pageSize, cfg.MaxPages, page)
-		sections[i] = display.StopSection{Label: s.Label, Arrivals: full[start:end]}
+		sec := display.StopSection{Label: s.Label, Arrivals: full[start:end]}
+		if len(full) == 0 {
+			sec.EmptyTitle, sec.EmptyDetail = empties[i].explain(db, live, s, cfg, routeFilter, now, rlog)
+		} else {
+			empties[i].reset()
+		}
+		sections[i] = sec
 	}
 
+	renderer.Weather = wx.Label(now)
 	img := renderer.Render(sections, now, updated, drv.Width(), drv.Height())
 	if err := drv.DisplayFrame(img); err != nil {
 		slog.Error("display frame", "err", err)

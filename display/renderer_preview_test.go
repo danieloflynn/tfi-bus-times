@@ -32,15 +32,16 @@ func TestRenderPreview(t *testing.T) {
 			},
 		},
 		{
-			Label: "Dart",
-			Arrivals: []gtfs.Arrival{
-				{RouteShort: "DART", Platform: "3", Headsign: "Greystones", ScheduledTime: min(0), RealtimeTime: min(0)},
-				{RouteShort: "DART", Platform: "1", Headsign: "Malahide", ScheduledTime: min(12)},
-			},
+			// An empty section with its explanation (see display.EmptyText),
+			// as shown during the Nov 2026 weekend DART closure.
+			Label:       "Dart",
+			EmptyTitle:  "No services scheduled today",
+			EmptyDetail: "Next: Mon 06:06",
 		},
 	}
 
-	img := display.Render(sections, now, now, 1024, 600)
+	r := &display.Renderer{Weather: "9°C Drizzle · Rain 40%"}
+	img := r.Render(sections, now, now, 1024, 600)
 
 	if err := os.MkdirAll("../mock_output", 0o755); err != nil {
 		t.Fatal(err)
