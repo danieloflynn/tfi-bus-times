@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-const schemaVer = 4
+// 5: trips with a blank trip_headsign fall back to their last stop's name, so
+// caches built from TFI's 2 Dec 2026 ZIP (blank for a third of Irish Rail)
+// must be rebuilt rather than reused.
+const schemaVer = 5
 
 // gtfsDayNames is the calendar.txt weekday column order (GTFS Monday-first).
 // Package-level so the calendar row callback doesn't allocate it per row.
@@ -345,23 +348,34 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 	// sorted). If a trip_id ever sorts before the previous one, grouping can't
 	// be trusted — a trip split across runs would get the wrong start time and
 	// could be matched to the wrong live update — so the index is dropped.
+	//
+	// The same runs also record each trip's last stop, the fallback for a
+	// blank trip_headsign: TFI's 2 Dec 2026 ZIP left it empty for about a third
+	// of Irish Rail trips, which the board showed as nameless trains.
 	tripStarts := make(map[string]int)
-	var runTrip string
-	runSeq, runStart := -1, -1
+	tripLastStop := make(map[string]string)
+	var runTrip, runLastStop string
+	runSeq, runStart, runMaxSeq := -1, -1, -1
 	startsUnordered := false
 	// Column indices, resolved on the first row: this callback runs for every
 	// row in the network (~8M), so per-row header map lookups add up on the Pi.
-	colTrip, colSeq, colDep, colArr := -1, -1, -1, -1
+	colTrip, colSeq, colDep, colArr, colStop := -1, -1, -1, -1, -1
 	endRun := func() {
-		if runTrip != "" && runStart >= 0 && tripsForStops[runTrip] {
+		if runTrip == "" || !tripsForStops[runTrip] {
+			return
+		}
+		if runStart >= 0 {
 			tripStarts[runTrip] = runStart
+		}
+		if runLastStop != "" {
+			tripLastStop[runTrip] = runLastStop
 		}
 	}
 
 	if err := parseCSV(files, "stop_times.txt", func(header map[string]int, row []string) error {
 		rowCount++
 		if colTrip < 0 {
-			colTrip, colSeq, colArr = header["trip_id"], header["stop_sequence"], header["arrival_time"]
+			colTrip, colSeq, colArr, colStop = header["trip_id"], header["stop_sequence"], header["arrival_time"], header["stop_id"]
 			// departure_time is optional in practice; fall back to arrival.
 			colDep = colArr
 			if i, ok := header["departure_time"]; ok {
@@ -375,18 +389,24 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 					startsUnordered = true
 				}
 				endRun()
-				runTrip, runSeq, runStart = tripID, -1, -1
+				runTrip, runSeq, runStart, runMaxSeq, runLastStop = tripID, -1, -1, -1, ""
 			}
-			// The lowest stop_sequence is the trip's origin. Parse its departure
-			// (falling back to arrival) only when it beats the current lowest,
-			// so a sorted file parses one time per trip, not one per row.
-			if seq, err := strconv.Atoi(row[colSeq]); err == nil && (runSeq < 0 || seq < runSeq) {
-				t := row[colDep]
-				if t == "" {
-					t = row[colArr]
+			if seq, err := strconv.Atoi(row[colSeq]); err == nil {
+				// The lowest stop_sequence is the trip's origin. Parse its
+				// departure (falling back to arrival) only when it beats the
+				// current lowest, so a sorted file parses one time per trip.
+				if runSeq < 0 || seq < runSeq {
+					t := row[colDep]
+					if t == "" {
+						t = row[colArr]
+					}
+					if secs, err := parseGTFSTime(t); err == nil {
+						runSeq, runStart = seq, secs
+					}
 				}
-				if secs, err := parseGTFSTime(t); err == nil {
-					runSeq, runStart = seq, secs
+				// The highest is its destination.
+				if seq > runMaxSeq {
+					runMaxSeq, runLastStop = seq, row[colStop]
 				}
 			}
 		}
@@ -430,6 +450,7 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 	if startsUnordered {
 		slog.Warn("stop_times.txt is not grouped by trip_id; matching live updates by start time is disabled")
 		db.TripsByStart = nil
+		tripLastStop = nil
 	}
 	slog.Info("parsed stop_times", "rows", rowCount, "kept_trips", len(tripsForStops))
 
@@ -443,10 +464,17 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 			return nil
 		}
 		routeID := row[header["route_id"]]
+		headsign := row[header["trip_headsign"]]
+		if headsign == "" {
+			// Blank destination: show the last stop's name instead (the usual
+			// GTFS fallback). Nil tripLastStop (ungrouped stop_times) leaves it
+			// blank, as before.
+			headsign = db.StopNames[stopIDToNumber[tripLastStop[tripID]]]
+		}
 		db.Trips[tripID] = Trip{
 			RouteShort: db.RouteShortNames[routeID],
 			ServiceID:  row[header["service_id"]],
-			Headsign:   row[header["trip_headsign"]],
+			Headsign:   headsign,
 		}
 		if db.TripsByStart != nil {
 			if start, ok := tripStarts[tripID]; ok {

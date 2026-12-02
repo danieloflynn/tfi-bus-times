@@ -854,3 +854,45 @@ func TestStaticPipe_LoadOrBuildFromFixture(t *testing.T) {
 		t.Errorf("second LoadOrBuild should make exactly 1 HEAD request; made %d extra", extra)
 	}
 }
+
+// ---- blank trip_headsign ----
+
+// TestStaticPipe_BlankHeadsignUsesLastStop verifies that a trip with an empty
+// trip_headsign gets its last stop's name instead (TFI's 2 Dec 2026 ZIP left it
+// blank for about a third of Irish Rail trips, shown as nameless trains), while
+// a trip with a headsign keeps it. The destination is unwatched, so its name
+// has to come from a row the stop filter otherwise drops.
+func TestStaticPipe_BlankHeadsignUsesLastStop(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"stops.txt": "stop_id,stop_code,stop_name\n" +
+			"8350IR0122,,Greystones\n" +
+			"5001,5001,Watched\n" +
+			"5002,5002,Middle\n",
+		"routes.txt": "route_id,route_short_name\nR1,DART\n",
+		"trips.txt": "trip_id,route_id,service_id,trip_headsign\n" +
+			"T_BLANK,R1,S1,\n" +
+			"T_NAMED,R1,S1,Howth\n",
+		// Stop sequences out of order within a trip: the destination is the
+		// highest sequence, not the last row.
+		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+			"T_BLANK,10:00:00,10:00:00,5001,1\n" +
+			"T_BLANK,10:30:00,10:30:00,8350IR0122,3\n" +
+			"T_BLANK,10:10:00,10:10:00,5002,2\n" +
+			"T_NAMED,11:00:00,11:00:00,5001,1\n" +
+			"T_NAMED,11:30:00,11:30:00,8350IR0122,2\n",
+		"calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+			"S1,1,1,1,1,1,0,0,20230101,20231231\n",
+		"calendar_dates.txt": "service_id,date,exception_type\n",
+	}
+	db, err := BuildFromZIPFile(staticPipeZIPFile(t, dir, files), []string{"5001"})
+	if err != nil {
+		t.Fatalf("BuildFromZIPFile: %v", err)
+	}
+	if got := db.Trips["T_BLANK"].Headsign; got != "Greystones" {
+		t.Errorf("blank headsign = %q, want last stop name %q", got, "Greystones")
+	}
+	if got := db.Trips["T_NAMED"].Headsign; got != "Howth" {
+		t.Errorf("explicit headsign = %q, want it kept as %q", got, "Howth")
+	}
+}
