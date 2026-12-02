@@ -89,6 +89,9 @@ referenced code.
   matches by route + direction + start time on `start_date`; it refuses ambiguous matches and needs
   `direction_id`. `TripsByStart` relies on `stop_times.txt` being grouped by trip (TFI's is sorted) and is
   dropped if it isn't. Delays and cancellations are stored under the *static* trip ID.
+- A blank `trip_headsign` falls back to the trip's last stop name (TFI's 2 Dec 2026 ZIP left a third
+  of Irish Rail blank). It comes from the same per-trip runs as `TripsByStart`. Bump `schemaVer` when a
+  change alters what the build produces, so the Pi's gob cache is rebuilt rather than reused.
 - Diagnostic logs on the per-render path go through `LiveStore.DiagLogOnce`, at most once per poll.
 - `ExplainEmpty` scans ~9 service days of stop times. Call it only for empty sections and only via
   `emptyCache`, which recomputes when the minute, the poll, or the StaticDB changes. Planned closures
