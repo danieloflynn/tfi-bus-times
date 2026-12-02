@@ -236,6 +236,11 @@ type Poller struct {
 	// methods no-op on a nil receiver), so existing callers/tests are
 	// unaffected.
 	remote *remotelog.Client
+
+	// matchingByStart records whether the previous parse had to match any
+	// trips by route/direction/start time, so the switch into and out of that
+	// state is reported once rather than every poll.
+	matchingByStart bool
 }
 
 // NewPoller creates a Poller for the given GTFS-RT endpoint. db is a holder so
@@ -447,8 +452,23 @@ func (p *Poller) parse(data []byte) error {
 	slog.Debug("realtime parsed",
 		"updates", d.nUpdates, "added", d.nAdded,
 		"cancelled", d.nCancelled, "unknown", d.nUnknown,
+		"matched_by_start", d.nByStart,
 		"feed_time", feedTime.Format(time.RFC3339),
 	)
+	// Matching by start time means the live feed's trip IDs have moved ahead of
+	// the static timetable. Report the transitions so the remote log shows when
+	// TFI's feeds diverged and when a static refresh brought them back in line.
+	if byStart := d.nByStart > 0; byStart != p.matchingByStart {
+		p.matchingByStart = byStart
+		if byStart {
+			msg := fmt.Sprintf("realtime trip IDs not in static timetable; matched %d trips by route/start time", d.nByStart)
+			slog.Info(msg)
+			p.remote.Info(msg)
+		} else {
+			slog.Info("realtime trip IDs match the static timetable again")
+			p.remote.Info("realtime trip IDs match the static timetable again")
+		}
+	}
 	return nil
 }
 

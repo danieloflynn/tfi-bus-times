@@ -47,6 +47,8 @@ Exact versions: `go.mod`.
   - `realtime.go` / `realtime_decode.go` — `Poller` fetches TripUpdates; a custom streaming
     wire-format decoder fills the concurrent-safe `LiveStore` (delays, cancellations, added trips).
   - `arrivals.go` — `QueryArrivals[Into]` joins static + live into a time-sorted `[]Arrival` for a stop.
+  - `tripmatch.go` — fallback that matches an RT trip whose `trip_id` isn't in `StaticDB` by
+    route + direction + start time + service day (`StaticDB.TripsByStart`).
   - `explain.go` — `ExplainEmpty` classifies an empty stop (no service today / all cancelled /
     finished / gap) and finds the next scheduled departure, from the timetable + RT cancellations.
   - `httpclient.go` — the package's only HTTP clients.
@@ -82,6 +84,11 @@ referenced code.
 - Added trips (`ADDED`): resolve raw `stop_id`s via `StopIDToNumber`, show unresolved routes even
   under a whitelist (`RouteResolved`), and fall back to `departure` when `arrival` is absent.
 - Walking cutoff is strictly-under: an arrival exactly at `now + walking_minutes` is shown.
+- TFI's live feed can move an operator to new trip IDs days before the static ZIP does (Dec 2026:
+  Dublin Bus and Irish Rail), so every one of its arrivals reverts to scheduled. `resolveTrip` then
+  matches by route + direction + start time on `start_date`; it refuses ambiguous matches and needs
+  `direction_id`. `TripsByStart` relies on `stop_times.txt` being grouped by trip (TFI's is sorted) and is
+  dropped if it isn't. Delays and cancellations are stored under the *static* trip ID.
 - Diagnostic logs on the per-render path go through `LiveStore.DiagLogOnce`, at most once per poll.
 - `ExplainEmpty` scans ~9 service days of stop times. Call it only for empty sections and only via
   `emptyCache`, which recomputes when the minute, the poll, or the StaticDB changes. Planned closures

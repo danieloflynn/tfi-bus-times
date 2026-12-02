@@ -3,6 +3,7 @@ package gtfs
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
@@ -35,8 +36,11 @@ const (
 	fieldTUStopTimeUpdate = 2
 	// TripDescriptor
 	fieldTDTripID      = 1
+	fieldTDStartTime   = 2
+	fieldTDStartDate   = 3
 	fieldTDScheduleRel = 4
 	fieldTDRouteID     = 5
+	fieldTDDirectionID = 6
 	// StopTimeUpdate
 	fieldSTUStopSequence = 1
 	fieldSTUArrival      = 2
@@ -86,7 +90,39 @@ type feedDecoder struct {
 	// total, so a stable feed reallocates ~once.
 	delayArena []StopDelay
 
-	nUpdates, nAdded, nCancelled, nUnknown int
+	// nByStart counts trips whose trip_id wasn't in the static data but were
+	// matched by route/direction/start time (see tripmatch.go).
+	nUpdates, nAdded, nCancelled, nUnknown, nByStart int
+}
+
+// tripDesc holds the TripDescriptor fields the decoder uses. The byte slices
+// alias the feed buffer and are only valid during the parse.
+type tripDesc struct {
+	tripID, routeID      []byte
+	startTime, startDate []byte
+	rel                  int32
+	direction            int32
+	hasDirection         bool
+}
+
+// resolveTrip returns the static trip ID for a realtime trip: its own trip_id
+// when the static data has it, else a unique route/direction/start-time match
+// (the live feed can move to new trip IDs before the static ZIP does — see
+// tripmatch.go). ok is false when neither finds the trip. The returned string
+// is the one already stored in StaticDB, so a match allocates nothing.
+func (d *feedDecoder) resolveTrip(td *tripDesc) (id string, byStart, ok bool) {
+	if _, found := d.db.Trips[string(td.tripID)]; found {
+		return "", false, true
+	}
+	if !td.hasDirection {
+		var dir [0]byte
+		id, ok = matchTripByStart(d.db, td.routeID, dir[:], td.startTime, td.startDate)
+	} else {
+		var dirBuf [12]byte
+		dir := strconv.AppendInt(dirBuf[:0], int64(td.direction), 10)
+		id, ok = matchTripByStart(d.db, td.routeID, dir, td.startTime, td.startDate)
+	}
+	return id, ok, ok
 }
 
 // decodeFeed walks the top-level FeedMessage, extracting the header timestamp
@@ -189,8 +225,7 @@ func (d *feedDecoder) decodeEntity(b []byte) error {
 // relationship is known before stops are interpreted, regardless of wire
 // order) and once for the StopTimeUpdates — both linear over a small buffer.
 func (d *feedDecoder) decodeTripUpdate(b []byte) error {
-	var tripID, routeID []byte
-	var rel int32
+	var td tripDesc
 
 	// Pass 1: TripDescriptor (TripUpdate field 1).
 	for rest := b; len(rest) > 0; {
@@ -205,7 +240,7 @@ func (d *feedDecoder) decodeTripUpdate(b []byte) error {
 				return fmt.Errorf("decode trip: %w", protowire.ParseError(m))
 			}
 			var err error
-			if tripID, routeID, rel, err = decodeTripDescriptor(v); err != nil {
+			if td, err = decodeTripDescriptor(v); err != nil {
 				return err
 			}
 			rest = rest[m:]
@@ -218,7 +253,8 @@ func (d *feedDecoder) decodeTripUpdate(b []byte) error {
 		rest = rest[m:]
 	}
 
-	switch int(rel) {
+	tripID, routeID := td.tripID, td.routeID
+	switch int(td.rel) {
 	case tripCancelled:
 		// Only record cancellations for trips that serve a watched stop (present
 		// in db.Trips, which is built filtered to those trips). QueryArrivals only
@@ -226,12 +262,16 @@ func (d *feedDecoder) decodeTripUpdate(b []byte) error {
 		// feed cancels network-wide — is pure waste (a string alloc per cancelled
 		// trip). watched == nil means no configured filter (watch-all): keep every
 		// one, as the LiveStore carry-over contract tests expect.
-		if d.watched != nil {
-			if _, ok := d.db.Trips[string(tripID)]; !ok {
-				return nil
-			}
+		staticID, byStart, known := d.resolveTrip(&td)
+		if !known && d.watched != nil {
+			return nil
 		}
-		d.newCancels[string(tripID)] = d.feedTime
+		if byStart {
+			d.nByStart++
+		} else {
+			staticID = string(tripID)
+		}
+		d.newCancels[staticID] = d.feedTime
 		d.nCancelled++
 		return nil
 	case tripAdded:
@@ -240,9 +280,13 @@ func (d *feedDecoder) decodeTripUpdate(b []byte) error {
 
 	// Scheduled trip. Use the no-copy map lookup; only materialise the trip ID
 	// string when it is actually stored in newDelays.
-	if _, ok := d.db.Trips[string(tripID)]; !ok {
+	staticID, byStart, known := d.resolveTrip(&td)
+	if !known {
 		d.nUnknown++
 		return nil
+	}
+	if byStart {
+		d.nByStart++
 	}
 	if err := d.collectStops(b); err != nil {
 		return err
@@ -273,7 +317,10 @@ func (d *feedDecoder) decodeTripUpdate(b []byte) error {
 		// into the next trip's region of the arena.
 		delays := d.delayArena[start:end:end]
 		sortStopDelays(delays)
-		d.newDelays[string(tripID)] = delays
+		if !byStart {
+			staticID = string(tripID)
+		}
+		d.newDelays[staticID] = delays
 	}
 	return nil
 }
@@ -368,44 +415,51 @@ func (d *feedDecoder) collectStops(b []byte) error {
 
 // decodeTripDescriptor extracts trip_id, route_id and schedule_relationship.
 // trip_id and route_id are returned as sub-slices of the input (no allocation).
-func decodeTripDescriptor(b []byte) (tripID, routeID []byte, rel int32, err error) {
+func decodeTripDescriptor(b []byte) (td tripDesc, err error) {
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return nil, nil, 0, fmt.Errorf("decode td tag: %w", protowire.ParseError(n))
+			return tripDesc{}, fmt.Errorf("decode td tag: %w", protowire.ParseError(n))
 		}
 		b = b[n:]
 		switch {
-		case num == fieldTDTripID && typ == protowire.BytesType:
+		case typ == protowire.BytesType && (num == fieldTDTripID || num == fieldTDRouteID ||
+			num == fieldTDStartTime || num == fieldTDStartDate):
 			v, m := protowire.ConsumeBytes(b)
 			if m < 0 {
-				return nil, nil, 0, fmt.Errorf("decode trip_id: %w", protowire.ParseError(m))
+				return tripDesc{}, fmt.Errorf("decode td field %d: %w", num, protowire.ParseError(m))
 			}
-			tripID = v
-			b = b[m:]
-		case num == fieldTDRouteID && typ == protowire.BytesType:
-			v, m := protowire.ConsumeBytes(b)
-			if m < 0 {
-				return nil, nil, 0, fmt.Errorf("decode route_id: %w", protowire.ParseError(m))
+			switch num {
+			case fieldTDTripID:
+				td.tripID = v
+			case fieldTDRouteID:
+				td.routeID = v
+			case fieldTDStartTime:
+				td.startTime = v
+			case fieldTDStartDate:
+				td.startDate = v
 			}
-			routeID = v
 			b = b[m:]
-		case num == fieldTDScheduleRel && typ == protowire.VarintType:
+		case typ == protowire.VarintType && (num == fieldTDScheduleRel || num == fieldTDDirectionID):
 			v, m := protowire.ConsumeVarint(b)
 			if m < 0 {
-				return nil, nil, 0, fmt.Errorf("decode trip rel: %w", protowire.ParseError(m))
+				return tripDesc{}, fmt.Errorf("decode td field %d: %w", num, protowire.ParseError(m))
 			}
-			rel = int32(v)
+			if num == fieldTDScheduleRel {
+				td.rel = int32(v)
+			} else {
+				td.direction, td.hasDirection = int32(v), true
+			}
 			b = b[m:]
 		default:
 			m := protowire.ConsumeFieldValue(num, typ, b)
 			if m < 0 {
-				return nil, nil, 0, fmt.Errorf("skip td field: %w", protowire.ParseError(m))
+				return tripDesc{}, fmt.Errorf("skip td field: %w", protowire.ParseError(m))
 			}
 			b = b[m:]
 		}
 	}
-	return tripID, routeID, rel, nil
+	return td, nil
 }
 
 // decodeStopTimeUpdate extracts the scalar fields parse needs from one
