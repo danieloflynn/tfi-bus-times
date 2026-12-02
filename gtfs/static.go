@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-const schemaVer = 3
+const schemaVer = 4
 
 // gtfsDayNames is the calendar.txt weekday column order (GTFS Monday-first).
 // Package-level so the calendar row callback doesn't allocate it per row.
@@ -60,9 +60,18 @@ type StaticDB struct {
 	// stop_code we key everything else by (notably for rail), so added trips
 	// would otherwise be filed under an unrecognised stop and never shown.
 	StopIDToNumber map[string]string
-	Timestamp       time.Time         // ZIP Last-Modified (used for cache invalidation)
-	FilterStops     []string          // sorted list of stop numbers used during build
-	SchemaVer       int
+	// TripsByStart indexes the trips in Trips by tripStartKey(route_id,
+	// direction_id, first-stop departure). It lets the realtime decoder match a
+	// TripUpdate whose trip_id isn't in Trips — which happens when TFI's live
+	// feed moves an operator to a new timetable version before the published
+	// static ZIP catches up, so every trip ID changes. Several trips can share
+	// a key (e.g. weekday and Saturday services at the same time); the decoder
+	// picks the one whose service runs on the update's start_date. Nil when the
+	// index couldn't be built safely (see buildFromZIPFile).
+	TripsByStart map[string][]string
+	Timestamp    time.Time // ZIP Last-Modified (used for cache invalidation)
+	FilterStops  []string  // sorted list of stop numbers used during build
+	SchemaVer    int
 }
 
 // LoadOrBuild returns a StaticDB, loading from the gob cache if it is fresh,
@@ -218,6 +227,7 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 		StopPlatforms:   make(map[string]string),
 		RouteShortNames: make(map[string]string),
 		StopIDToNumber:  make(map[string]string),
+		TripsByStart:    make(map[string][]string),
 		Timestamp:       zipTime,
 		FilterStops:     filterStops,
 		SchemaVer:       schemaVer,
@@ -327,8 +337,60 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 	tripsForStops := make(map[string]bool)
 	rowCount := 0
 
+	// Each trip's first-stop departure, for the TripsByStart index. Tracked
+	// streaming, one trip "run" at a time, so we never hold a map of every
+	// trip in the network (the stop filter drops most of them): when a run
+	// ends we keep its start only if the trip serves a watched stop. That
+	// relies on stop_times.txt being grouped by trip_id, which TFI's is (it is
+	// sorted). If a trip_id ever sorts before the previous one, grouping can't
+	// be trusted — a trip split across runs would get the wrong start time and
+	// could be matched to the wrong live update — so the index is dropped.
+	tripStarts := make(map[string]int)
+	var runTrip string
+	runSeq, runStart := -1, -1
+	startsUnordered := false
+	// Column indices, resolved on the first row: this callback runs for every
+	// row in the network (~8M), so per-row header map lookups add up on the Pi.
+	colTrip, colSeq, colDep, colArr := -1, -1, -1, -1
+	endRun := func() {
+		if runTrip != "" && runStart >= 0 && tripsForStops[runTrip] {
+			tripStarts[runTrip] = runStart
+		}
+	}
+
 	if err := parseCSV(files, "stop_times.txt", func(header map[string]int, row []string) error {
 		rowCount++
+		if colTrip < 0 {
+			colTrip, colSeq, colArr = header["trip_id"], header["stop_sequence"], header["arrival_time"]
+			// departure_time is optional in practice; fall back to arrival.
+			colDep = colArr
+			if i, ok := header["departure_time"]; ok {
+				colDep = i
+			}
+		}
+		if !startsUnordered {
+			tripID := row[colTrip]
+			if tripID != runTrip {
+				if tripID < runTrip {
+					startsUnordered = true
+				}
+				endRun()
+				runTrip, runSeq, runStart = tripID, -1, -1
+			}
+			// The lowest stop_sequence is the trip's origin. Parse its departure
+			// (falling back to arrival) only when it beats the current lowest,
+			// so a sorted file parses one time per trip, not one per row.
+			if seq, err := strconv.Atoi(row[colSeq]); err == nil && (runSeq < 0 || seq < runSeq) {
+				t := row[colDep]
+				if t == "" {
+					t = row[colArr]
+				}
+				if secs, err := parseGTFSTime(t); err == nil {
+					runSeq, runStart = seq, secs
+				}
+			}
+		}
+
 		stopID := row[header["stop_id"]]
 		stopNumber := stopIDToNumber[stopID]
 		if len(filterSet) > 0 && !filterSet[stopNumber] {
@@ -361,6 +423,14 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 	}); err != nil {
 		return nil, fmt.Errorf("parsing stop_times.txt: %w", err)
 	}
+	// The last run is only complete now. (Its watched-stop row, if any, may
+	// have come after the run's first row, so tripsForStops is checked here,
+	// after the whole run has been seen — likewise for every earlier run.)
+	endRun()
+	if startsUnordered {
+		slog.Warn("stop_times.txt is not grouped by trip_id; matching live updates by start time is disabled")
+		db.TripsByStart = nil
+	}
 	slog.Info("parsed stop_times", "rows", rowCount, "kept_trips", len(tripsForStops))
 
 	// 6. trips.txt: build db.Trips directly, keeping only trips that serve our
@@ -372,10 +442,22 @@ func buildFromZIPFile(path string, zipTime time.Time, filterStops []string) (*St
 		if len(tripsForStops) > 0 && !tripsForStops[tripID] {
 			return nil
 		}
+		routeID := row[header["route_id"]]
 		db.Trips[tripID] = Trip{
-			RouteShort: db.RouteShortNames[row[header["route_id"]]],
+			RouteShort: db.RouteShortNames[routeID],
 			ServiceID:  row[header["service_id"]],
 			Headsign:   row[header["trip_headsign"]],
+		}
+		if db.TripsByStart != nil {
+			if start, ok := tripStarts[tripID]; ok {
+				var dir string
+				if i, ok := header["direction_id"]; ok && i < len(row) {
+					dir = row[i]
+				}
+				var kb [128]byte
+				key := string(appendTripStartKey(kb[:0], routeID, dir, start))
+				db.TripsByStart[key] = append(db.TripsByStart[key], tripID)
+			}
 		}
 		return nil
 	}); err != nil {
