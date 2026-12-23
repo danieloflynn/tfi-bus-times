@@ -26,7 +26,7 @@ Debug tools: `go run ./tools/inspectfeed <feed.gtfsr>` dumps a captured RT feed;
 
 ## Stack
 
-Go 1.27 · `golang.org/x/image` (font rendering) · `periph.io/x/{conn,host}/v3` (LCD) ·
+Go 1.27 · `golang.org/x/image` (font rendering) ·
 `google.golang.org/protobuf` + `protowire` (GTFS-RT) · `gopkg.in/yaml.v3` (config).
 Exact versions: `go.mod`.
 
@@ -125,7 +125,8 @@ referenced code.
   panic — covered by the fuzz target and `pipeline_golden_test.go`.
 
 **Hardware & build**
-- periph.io imports only in `hardware_linux.go` and `display/driver/lcd_dpi.go`.
+- The LCD driver (`display/driver/lcd_dpi.go`) writes directly to the Linux framebuffer. Keep hardware
+  code there and in `hardware_linux.go`, both build-tagged `linux`.
 - The board version (`display.Version`, shown top-left on the HD header) is injected with
   `-ldflags "-X tfi-display/display.Version=v<commit count>"`. The release workflow needs `fetch-depth: 0`.
 
