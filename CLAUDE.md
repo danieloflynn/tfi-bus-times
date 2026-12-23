@@ -26,7 +26,7 @@ Debug tools: `go run ./tools/inspectfeed <feed.gtfsr>` dumps a captured RT feed;
 
 ## Stack
 
-Go 1.24 · `golang.org/x/image` (font rendering) · `periph.io/x/{conn,host}/v3` (LCD) ·
+Go 1.27 · `golang.org/x/image` (font rendering) · `periph.io/x/{conn,host}/v3` (LCD) ·
 `google.golang.org/protobuf` + `protowire` (GTFS-RT) · `gopkg.in/yaml.v3` (config).
 Exact versions: `go.mod`.
 
