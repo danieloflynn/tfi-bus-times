@@ -62,7 +62,7 @@ Exact versions: `go.mod`.
   binary and `/api/tfi/v1/config_files/fetch` for config, installing via `updater`.
 - **`updater/`** — install logic with no network calls: `Run` (binary) and `ApplyConfig`
   (config file), each doing backup → atomic write → service restart → verify → rollback.
-- **`remotelog/`** — fire-and-forget device log reporting to the update server.
+- **`remotelog/`** — queues device logs on disk and sends them to the update server hourly, on the hour.
 - **`weather/`** — Met Éireann point-forecast client (no key, CC BY 4.0) → header label
   (`Summary.Label`), published through an atomic `Store` that hides labels older than 3 h.
 - **`hardware_linux.go` / `hardware_stub.go`** — build-tag split, so the binary also builds on macOS for mock runs.
@@ -106,7 +106,8 @@ referenced code.
 - Feed watchdog (`feed_watchdog_seconds`) exits the process when polls stop succeeding.
   `tfi-display.service` relies on `Restart=always` and orders after `time-sync.target` (the Pi has no RTC).
 - The header shows `! STALE` past `display.StaleAfter` (`staleThreshold`: 10 missed polls, floored at 10 min). Don't make it twitchier.
-- `remotelog` must never block or crash the device: async POSTs, failures swallowed, nil-receiver-safe.
+- `remotelog` must never block or crash the device: saves and POSTs run in the background, failures are
+  retried the next hour, nil-receiver-safe. Call `Save()` before any `os.Exit`, or the last lines are lost.
 - The agent stages downloads in `/var/lib/tfi-agent/staging`, never the exe dir (writing over the
   running binary fails with `ETXTBSY`). Installs use `.new` + rename and keep a `.prev` copy.
 - The agent installs when the version *differs* (so central rollbacks propagate). It blacklists

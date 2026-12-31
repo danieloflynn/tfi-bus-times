@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -39,10 +41,11 @@ func main() {
 
 	// Reports this device's own log lines to the update server, using the same
 	// base_url/device_token tfi-agent already syncs config/releases with. A
-	// diagnostic sink only — see remotelog package doc for the fire-and-forget
-	// contract. rlog is safe to use even when base_url/device_token are unset
+	// diagnostic sink only — see remotelog package doc for how lines are batched.
+	// rlog is safe to use even when base_url/device_token are unset
 	// (Log becomes a no-op).
 	rlog := remotelog.New(cfg.BaseURL, cfg.DeviceToken, remotelog.ParseLevel(cfg.RemoteLogLevel))
+	rlog.Start(context.Background(), filepath.Join(cfg.DataDir, "unsent-logs.json"))
 	rlog.Info("tfi-display starting up")
 
 	// --- Static data ---
@@ -56,6 +59,7 @@ func main() {
 	if err != nil {
 		slog.Error("loading static data", "err", err)
 		rlog.Error("loading static GTFS data: " + err.Error())
+		rlog.Save()
 		os.Exit(1)
 	}
 
@@ -79,6 +83,7 @@ func main() {
 		if err != nil {
 			slog.Error("creating mock driver", "err", err)
 			rlog.Error("creating mock driver: " + err.Error())
+			rlog.Save()
 			os.Exit(1)
 		}
 	} else {
@@ -86,6 +91,7 @@ func main() {
 		if err != nil {
 			slog.Error("opening hardware display", "err", err)
 			rlog.Error("opening hardware display: " + err.Error())
+			rlog.Save()
 			os.Exit(1)
 		}
 	}
@@ -93,6 +99,7 @@ func main() {
 	if err := drv.Init(); err != nil {
 		slog.Error("display init", "err", err)
 		rlog.Error("display init: " + err.Error())
+		rlog.Save()
 		os.Exit(1)
 	}
 
@@ -210,9 +217,8 @@ func main() {
 				rlog.Error(fmt.Sprintf(
 					"watchdog: no successful realtime poll for %s (limit %s) — exiting for restart",
 					age, limit))
-				// Give the fire-and-forget remote log a moment to leave the device;
-				// the journal entry above is already durable either way.
-				time.Sleep(500 * time.Millisecond)
+				// Keep the line above for the next run to send.
+				rlog.Save()
 				// Non-zero so systemd treats it as a failure and restarts us.
 				os.Exit(1)
 			}
@@ -315,10 +321,8 @@ func main() {
 			slog.Info("shutting down", "signal", sig)
 			rlog.Info(fmt.Sprintf("shutting down (signal %s)", sig))
 			drv.Sleep()
-			// rlog.Info above fires from a background goroutine; give it a brief
-			// window to actually reach the network before os.Exit tears the
-			// process down, otherwise the shutdown log is silently lost.
-			time.Sleep(200 * time.Millisecond)
+			// Keep the line above for the next run to send.
+			rlog.Save()
 			os.Exit(0)
 		}
 	}

@@ -80,10 +80,11 @@ type Agent struct {
 	// remote reports the agent's own activity to the update server
 	// (POST /activity_logs/report) using the same device_token as config
 	// sync/failure reporting. reloadSettings keeps its target/token/level in
-	// sync with secrets.yaml/config.yaml each cycle. Fire-and-forget: never
+	// sync with secrets.yaml/config.yaml each cycle. Sent in hourly batches: never
 	// blocks the agent loop, and a zero-value Client (as in tests that build
 	// Agent by hand) is nil-safe.
-	remote *remotelog.Client
+	remote     *remotelog.Client
+	unsentLogs string // where remote keeps lines it hasn't sent yet
 
 	// Hooks over the updater package, swapped out in tests so unit tests never
 	// touch systemctl or the real filesystem layout.
@@ -113,15 +114,19 @@ func New(configPath, secretsPath string) (*Agent, error) {
 		retryAttempts:   defaultRetryAttempts,
 		retryDelay:      defaultRetryDelay,
 		remote:          remotelog.New("", "", remotelog.LevelInfo),
+		unsentLogs:      filepath.Join(filepath.Dir(defaultBadVersionsFile), "unsent-logs.json"),
 		runUpdate:       updater.Run,
 		applyConfig:     updater.ApplyConfig,
 	}, nil
 }
 
 // Run loops until ctx is cancelled. Each iteration reloads settings, runs one
-// sync cycle, then waits for the configured interval. A failed cycle is logged
+// sync cycle, then waits for the next multiple of the configured interval on the
+// clock. An hourly check-in therefore lands with the hourly logs, and the
+// server's database wakes once for both. A failed cycle is logged
 // and retried next tick — the running display is never disturbed on failure.
 func (a *Agent) Run(ctx context.Context) error {
+	a.remote.Start(ctx, a.unsentLogs)
 	first := true
 	for {
 		a.reloadSettings()
@@ -135,8 +140,9 @@ func (a *Agent) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			log.Printf("tfi-agent: shutting down")
 			a.remote.Info("tfi-agent shutting down")
+			a.remote.Save()
 			return nil
-		case <-time.After(a.interval):
+		case <-time.After(remotelog.UntilNext(time.Now(), a.interval)):
 		}
 	}
 }

@@ -196,9 +196,9 @@ Both `tfi-display` and `tfi-agent` can report their own log lines to the same ba
 
 | Endpoint | Auth | Purpose |
 | --- | --- | --- |
-| `POST /api/tfi/v1/activity_logs/report` | `Authorization: Bearer <device_token>` | `{"activity_log": {"level": "info", "message": "..."}}`. `level` is one of `debug`/`info`/`warn`/`error`. |
+| `POST /api/tfi/v1/activity_logs/report` | `Authorization: Bearer <device_token>` | `{"activity_logs": [{"level": "info", "message": "...", "logged_at": "2026-12-31T09:00:00.123456Z"}]}`, up to 200 at a time. `level` is one of `debug`/`info`/`warn`/`error`. |
 
-This reuses the same `base_url`/`device_token` from `secrets.yaml` — no separate credential. It's purely a diagnostic sink: sending is fire-and-forget (from a background goroutine, with its own short timeout) and any failure is swallowed after a local log line, so a slow or unreachable logging backend can never block or crash the device. Without `device_token`/`base_url` set, logging calls are silent no-ops.
+This reuses the same `base_url`/`device_token` from `secrets.yaml` — no separate credential. Lines are sent together at the top of each hour, and `tfi-agent` lines its check-ins up with the clock too, so a server that sleeps when idle is woken once for everything. Unsent lines are kept in `unsent-logs.json` in each program's data directory, so they survive restarts; a server that has already saved a line should ignore it if it is sent again. It's purely a diagnostic sink: saving and sending happen in the background and failures are retried the next hour, so a slow or unreachable logging backend can never block or crash the device. Without `device_token`/`base_url` set, logging calls are silent no-ops.
 
 `remote_log_level` in `config.yaml` (default `info`) filters which levels are sent — set it to `debug` for verbose diagnostics (e.g. every successful GTFS poll), or `warn`/`error` to quiet it down.
 
